@@ -1,0 +1,124 @@
+# Copiar a .github/workflows/security-gate-remote.yml del repositorio A REVISAR (el del cliente).
+# El código nunca sale de GitHub: se analiza en un runner efímero y solo se publica el informe CIFRADO con age.
+# Configuración en el repo del cliente:
+#   Variable  SG_AGE_PUBKEY            llave PÚBLICA age (age1...) de quien recibe el informe. Se genera con `age-keygen`; la privada nunca se sube.
+#   Secreto   SECURITY_GATE_REPO_TOKEN token de solo lectura al repo del agente (mejor: una GitHub App / deploy key).
+#   Secreto   CLAUDE_CODE_OAUTH_TOKEN  solo si se usa ai=true; debe ser de una cuenta del cliente, no la tuya.
+# Disparo: pestaña Actions > security-gate-remote > Run workflow, o API: POST /repos/{o}/{r}/actions/workflows/security-gate-remote.yml/dispatches
+name: security-gate-remote
+on:
+  workflow_dispatch:
+    inputs:
+      frameworks:
+        description: "Marcos ISO separados por coma (iso27001,iso27002,iso27017,iso27018,iso27701,iso27034)"
+        default: "iso27001"
+      ai:
+        description: "Usar IA (envía fragmentos a Anthropic). false = solo escáneres deterministas"
+        type: boolean
+        default: false
+      fail_on_block:
+        description: "Fallar el job si el semáforo bloquea"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read          # nada más: no escribe en el repo ni en PRs
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0, path: project, persist-credentials: false }
+      - uses: actions/checkout@v4
+        with:
+          repository: Juan06209/security-gate
+          ssh-key: ${{ secrets.SECURITY_GATE_DEPLOY_KEY }}
+          path: security-gate
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - name: Dependencias
+        run: |
+          pip install pyyaml playwright
+          sudo apt-get update -qq && sudo apt-get install -y -qq age
+      - name: Análisis
+        id: scan
+        working-directory: security-gate
+        env:
+          P: ${{ github.workspace }}/project
+          FW: ${{ inputs.frameworks }}
+          AI: ${{ inputs.ai }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: |
+          set +e
+          unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN
+          chmod +x run-headless.sh scanners/*.sh sandbox/*.sh 2>/dev/null   # los archivos llegan de Windows sin permiso de ejecución
+          # si el proyecto no trae configuración, se crea una mínima solo en el runner (no se commitea)
+          if [ ! -f "$P/.security-gate/project-config.yml" ]; then
+            mkdir -p "$P/.security-gate"
+            { echo "project: ${GITHUB_REPOSITORY##*/}"; echo 'base_branch: main'; echo 'frameworks: []'; echo 'zap_active: false'; echo "uses_llm: false";
+              echo 'handles_payments: false'; echo 'data_classes: [pii, credentials]'; echo 'exclude_paths: [.github/workflows/security-gate-remote.yml]'; echo 'accepted_risks: []'; } > "$P/.security-gate/project-config.yml"
+          fi
+          # el contenedor corre como uid 10001; en Linux la carpeta de salida debe ser escribible por él
+          mkdir -p out/raw && touch out/run.log && chmod -R a+rwx out
+          if [ "$AI" = "true" ]; then
+            if [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ]; then
+              echo "::error::Falta el secreto CLAUDE_CODE_OAUTH_TOKEN (cuenta de Claude del cliente, se crea con 'claude setup-token'). Sin él no se puede usar IA."
+              echo "code=3" >> "$GITHUB_OUTPUT"; exit 0
+            fi
+            npm install -g --allow-scripts=@anthropic-ai/claude-code @anthropic-ai/claude-code
+            # en modo no interactivo Claude Code ignora los permisos del proyecto si el espacio de trabajo no es de confianza
+            printf '{"hasCompletedOnboarding":true,"projects":{"%s":{"hasTrustDialogAccepted":true},"%s":{"hasTrustDialogAccepted":true}}}' "$PWD" "$P" > "$HOME/.claude.json"
+            SG_FRAMEWORKS="$FW" bash ./run-headless.sh "$P" scan
+            code=$?
+            sudo chmod -R a+rwX out reports 2>/dev/null
+            # diagnóstico: solo estado y un fragmento corto del mensaje final (nunca el flujo completo, que puede traer código)
+            python - <<'DIAG'
+          import glob, json
+          for f in glob.glob("reports/*/stream.jsonl"):
+              for line in open(f, encoding="utf-8", errors="replace"):
+                  try: j = json.loads(line)
+                  except ValueError: continue
+                  if j.get("type") == "result":
+                      print("claude:", {k: j.get(k) for k in ("subtype", "is_error", "num_turns")}, "|", str(j.get("result"))[:240].replace("\n", " "))
+          DIAG
+            # si el análisis no produjo resultados no hay semáforo válido: no se reporta como "sale con plan"
+            [ -f out/findings.normalized.json ] || { echo "::error::La revisión con IA no produjo resultados (ver registro)"; code=4; }
+          else
+            # modo sin IA: escáneres en Docker aislado (sin red, repo solo lectura) + veredicto + informe
+            python lib/stage.py prep "$P" --framework "$FW" --no-report | tee "$RUNNER_TEMP/prep.json"
+            sudo chmod -R a+rwX out
+            grep -q '"ok": true' "$RUNNER_TEMP/prep.json" || { echo "::error::prep falló (ver registro)"; echo "code=4" >> "$GITHUB_OUTPUT"; exit 0; }
+            python lib/stage.py final "$P"
+            code=$?
+          fi
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+
+      - name: Cifrar el informe (solo el dueño de la llave privada puede abrirlo)
+        if: always()
+        working-directory: security-gate
+        env:
+          PUB: ${{ vars.SG_AGE_PUBKEY }}
+        run: |
+          [ -n "$PUB" ] || { echo "::error::Falta la variable SG_AGE_PUBKEY: no se publica nada sin cifrar"; exit 1; }
+          tar czf - reports | age -r "$PUB" -o "$RUNNER_TEMP/informe.tar.gz.age"
+          rm -rf reports runs out    # no queda texto claro en el runner
+
+      - name: Publicar informe cifrado
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: informe-cifrado
+          path: ${{ runner.temp }}/informe.tar.gz.age
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Semáforo
+        run: |
+          case "${{ steps.scan.outputs.code }}" in
+            0) echo "Aprobado" ;;
+            1) echo "::warning::Sale con plan: hay hallazgos altos" ;;
+            *) echo "::warning::Bloquea o falló (código ${{ steps.scan.outputs.code }})"; [ "${{ inputs.fail_on_block }}" = "true" ] && exit 1 || true ;;
+          esac
